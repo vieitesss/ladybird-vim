@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Run Ladybird in terminal mode with Vimium-style keys.
+
+Ladybird has no extensions, so this starts it with its Firefox DevTools
+server on a free localhost port and injects vimium.js into every page that
+loads. Arguments are passed through to Ladybird, e.g.
+`ladybird-vim --window-width 1280 URL`. Set LADYBIRD to choose the binary.
+Injection errors go to a log file, never to the terminal, because Ladybird
+owns the screen.
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+MACOS_APP = "/Applications/Ladybird.app/Contents/MacOS/ladybird"
+SCRIPT_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vimium.js")
+LOG_PATH = os.path.join(tempfile.gettempdir(), "ladybird-vim.log")
+
+
+def find_ladybird():
+    found = (
+        os.environ.get("LADYBIRD")
+        or shutil.which("ladybird")
+        or shutil.which("Ladybird")
+        or (MACOS_APP if os.path.exists(MACOS_APP) else None)
+    )
+    if not found:
+        sys.exit("ladybird-vim: Ladybird not found; install it or set LADYBIRD to its binary")
+    return found
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Devtools:
+    """Minimal client for the Firefox remote debugging protocol: `length:json` packets."""
+
+    def __init__(self, port):
+        for _ in range(100):
+            try:
+                self.sock = socket.create_connection(("127.0.0.1", port))
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError(f"no DevTools server on port {port}")
+        self.buf = b""
+        self.recv()  # greeting from root
+
+    def send(self, packet):
+        data = json.dumps(packet).encode()
+        self.sock.sendall(str(len(data)).encode() + b":" + data)
+
+    def recv(self):
+        while b":" not in self.buf:
+            self.buf += self._read()
+        size, rest = self.buf.split(b":", 1)
+        size = int(size)
+        while len(rest) < size:
+            rest += self._read()
+        self.buf = rest[size:]
+        return json.loads(rest[:size])
+
+    def _read(self):
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise EOFError
+        return chunk
+
+    def wait_for(self, match):
+        while True:
+            packet = self.recv()
+            if match(packet):
+                return packet
+
+
+def inject_into_every_page(port, script):
+    devtools = Devtools(port)
+    devtools.send({"to": "root", "type": "listTabs"})
+    tab = devtools.wait_for(lambda p: "tabs" in p)["tabs"][0]["actor"]
+    devtools.send({"to": tab, "type": "getWatcher"})
+    watcher = devtools.wait_for(lambda p: p.get("from") == tab and "actor" in p)["actor"]
+    # Ladybird announces each new document as a new frame target with its own console.
+    devtools.send({"to": watcher, "type": "watchTargets", "targetType": "frame"})
+    while True:
+        packet = devtools.recv()
+        if packet.get("type") == "target-available-form":
+            console = packet["target"]["consoleActor"]
+            devtools.send({"to": console, "type": "evaluateJSAsync", "text": script})
+
+
+def injector(port, script):
+    try:
+        inject_into_every_page(port, script)
+    except EOFError:
+        pass  # Ladybird exited
+    except Exception:
+        with open(LOG_PATH, "a") as log:
+            traceback.print_exc(file=log)
+
+
+def main():
+    with open(SCRIPT_PATH) as f:
+        script = f.read()
+    port = free_port()
+    browser = subprocess.Popen(
+        [find_ladybird(), "--headless=terminal", f"--devtools={port}", *sys.argv[1:]]
+    )
+    threading.Thread(target=injector, args=(port, script), daemon=True).start()
+    while True:
+        try:
+            sys.exit(browser.wait())
+        except KeyboardInterrupt:
+            pass  # Ladybird handles the key itself
+
+
+if __name__ == "__main__":
+    main()
