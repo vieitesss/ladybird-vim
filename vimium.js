@@ -102,6 +102,8 @@
     const text = label.toUpperCase();
     const typedText = text.slice(0, typed.length);
     const bold = document.createElement("b");
+    // Page CSS such as `b { font-weight: normal }` must not defeat the prefix.
+    bold.style.fontWeight = "bold";
     bold.textContent = typedText;
     tag.textContent = "";
     tag.append(bold, text.slice(typedText.length));
