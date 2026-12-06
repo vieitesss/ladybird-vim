@@ -40,7 +40,7 @@
     L: () => history.forward(),
     r: () => location.reload(),
     f: showHints,
-    gi: () => [...document.querySelectorAll("input:not([type=hidden]), textarea")].find(isVisible)?.focus(),
+    gi: () => [...document.querySelectorAll("input:not([type=hidden]), textarea")].find(visibleRect)?.focus(),
     o: () => openPrompt("open: ", openUrl),
     "/": () => openPrompt("/", (text) => { lastFind = text; find(false); }),
     n: () => find(false),
@@ -50,16 +50,19 @@
   const isEditable = (el) =>
     el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
 
-  function isVisible(el) {
+  // Returns the element's first client rect when it is on screen, otherwise null, so callers
+  // can collect the rect and never read layout for the same element twice.
+  function visibleRect(el) {
     const r = el.getClientRects()[0];
-    return r && r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 &&
-      r.top < innerHeight && r.left < innerWidth && getComputedStyle(el).visibility !== "hidden";
+    if (!(r && r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 &&
+      r.top < innerHeight && r.left < innerWidth)) return null;
+    return getComputedStyle(el).visibility === "hidden" ? null : r;
   }
 
+  // Returns the overlay element unappended, so it can be filled while detached.
   function overlay(css) {
     const el = document.createElement("div");
     el.style.cssText = `position:fixed;z-index:2147483647;font:bold 13px monospace;${css}`;
-    document.documentElement.append(el);
     return el;
   }
 
@@ -71,23 +74,37 @@
   }
 
   function showHints() {
-    const targets = [...document.querySelectorAll(CLICKABLE)].filter(isVisible);
+    // One layout read per candidate, all before the first DOM write.
+    const targets = [];
+    for (const el of document.querySelectorAll(CLICKABLE)) {
+      const rect = visibleRect(el);
+      if (rect) targets.push({ el, rect });
+    }
     if (!targets.length) return;
-    const layer = overlay("inset:0;pointer-events:none");
     const labels = hintLabels(targets.length);
-    hints = {
-      layer,
-      typed: "",
-      items: targets.map((el, i) => {
-        const r = el.getClientRects()[0];
-        const tag = document.createElement("span");
-        tag.textContent = labels[i].toUpperCase();
-        tag.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;padding:0 2px;` +
-          "background:#fabd2f;color:#282828;border:1px solid #282828;border-radius:2px";
-        layer.append(tag);
-        return { el, label: labels[i], tag };
-      }),
-    };
+    // The layer and its tags are built detached and inserted once at the end.
+    const layer = overlay("inset:0;pointer-events:none");
+    const items = targets.map(({ el, rect }, i) => {
+      const tag = document.createElement("span");
+      tag.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;padding:0 2px;` +
+        "font-weight:normal;background:#fabd2f;color:#282828;" +
+        "border:1px solid #282828;border-radius:2px";
+      renderTag(tag, labels[i], "");
+      layer.append(tag);
+      return { el, label: labels[i], tag };
+    });
+    document.documentElement.append(layer);
+    hints = { layer, typed: "", items };
+  }
+
+  // Labels are uppercase; the already-typed prefix is bold.
+  function renderTag(tag, label, typed) {
+    const text = label.toUpperCase();
+    const typedText = text.slice(0, typed.length);
+    const bold = document.createElement("b");
+    bold.textContent = typedText;
+    tag.textContent = "";
+    tag.append(bold, text.slice(typedText.length));
   }
 
   function closeHints() {
@@ -100,12 +117,21 @@
     if (key === "Backspace") hints.typed = hints.typed.slice(0, -1);
     else if (key.length === 1) hints.typed += key.toLowerCase();
     else return;
-    const matches = hints.items.filter((h) => h.label.startsWith(hints.typed));
-    for (const h of hints.items) h.tag.style.display = matches.includes(h) ? "" : "none";
-    if (matches.length === 0) return closeHints();
-    if (matches.length === 1 && matches[0].label === hints.typed) {
+    const typed = hints.typed;
+    let remaining = 0;
+    let match = null;
+    for (const h of hints.items) {
+      const hit = h.label.startsWith(typed);
+      h.tag.style.display = hit ? "" : "none";
+      if (!hit) continue;
+      remaining++;
+      match = h;
+      renderTag(h.tag, h.label, typed);
+    }
+    if (remaining === 0) return closeHints();
+    if (remaining === 1 && match.label === typed) {
       closeHints();
-      activate(matches[0].el);
+      activate(match.el);
     }
   }
 
@@ -128,6 +154,7 @@
     const input = document.createElement("input");
     input.style.cssText = "flex:1;font:inherit;background:transparent;color:inherit;border:0;outline:0";
     bar.append(label, input);
+    document.documentElement.append(bar);
     prompt = bar;
     input.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" && e.key !== "Escape") return;
