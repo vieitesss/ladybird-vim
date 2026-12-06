@@ -10,7 +10,7 @@ injects `vimium.js` into every page that loads.
 
 ## Requirements
 
-- Ladybird with terminal mode (`ladybird --headless=terminal`)
+- [Ladybird](https://ladybird.org)
 - A terminal that supports the kitty graphics protocol, such as kitty or Ghostty
 - Python 3
 
